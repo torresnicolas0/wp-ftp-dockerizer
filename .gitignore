@@ -1,0 +1,4 @@
+.env
+local-wordpress/
+*.sql
+*.sql.gz

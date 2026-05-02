@@ -1,0 +1,477 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ENV_FILE="$TOOL_DIR/.env"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  wp-ftp-dockerize [--env path/to/.env]
+
+Creates a local Docker WordPress clone from an FTP/FTPS WordPress folder.
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --env)
+      ENV_FILE="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+log() {
+  printf '[wp-ftp-dockerizer] %s\n' "$*"
+}
+
+die() {
+  printf '[wp-ftp-dockerizer] ERROR: %s\n' "$*" >&2
+  exit 1
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
+
+bool_is_true() {
+  case "${1:-}" in
+    true|TRUE|1|yes|YES|y|Y) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+random_hex() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex "${1:-16}"
+  elif command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr '[:upper:]' '[:lower:]' | tr -d '-'
+  else
+    date +%s%N
+  fi
+}
+
+escape_sed_replacement() {
+  printf '%s' "$1" | sed 's/[\/&]/\\&/g'
+}
+
+php_single_quoted_value() {
+  printf '%s' "$1" | sed "s/\\\\/\\\\\\\\/g; s/'/\\\\'/g"
+}
+
+require_cmd lftp
+require_cmd curl
+require_cmd docker
+require_cmd sed
+
+[[ -f "$ENV_FILE" ]] || die "Env file not found: $ENV_FILE"
+
+set -a
+# shellcheck disable=SC1090
+source "$ENV_FILE"
+set +a
+
+: "${FTP_USER:?FTP_USER is required}"
+: "${FTP_DOMAIN:?FTP_DOMAIN is required}"
+: "${FTP_PASSWORD:?FTP_PASSWORD is required}"
+: "${FTP_REMOTE_PATH:?FTP_REMOTE_PATH is required}"
+: "${REMOTE_PUBLIC_URL:?REMOTE_PUBLIC_URL is required}"
+
+PROJECT_DIR="${PROJECT_DIR:-./local-wordpress}"
+SITE_DIR="${SITE_DIR:-site}"
+DB_DIR="${DB_DIR:-db}"
+DB_DUMP_FILE="${DB_DUMP_FILE:-wordpress.sql.gz}"
+LOCAL_URL="${LOCAL_URL:-http://localhost:8080}"
+LOCAL_PORT="${LOCAL_PORT:-8080}"
+COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-wp-local}"
+WORDPRESS_IMAGE="${WORDPRESS_IMAGE:-wordpress:php8.2-apache}"
+WPCLI_IMAGE="${WPCLI_IMAGE:-wordpress:cli-php8.2}"
+MARIADB_IMAGE="${MARIADB_IMAGE:-mariadb:10.6}"
+MYSQL_DATABASE="${MYSQL_DATABASE:-wordpress}"
+MYSQL_USER="${MYSQL_USER:-wordpress}"
+MYSQL_PASSWORD="${MYSQL_PASSWORD:-wordpress}"
+MYSQL_ROOT_PASSWORD="${MYSQL_ROOT_PASSWORD:-wordpress}"
+FTP_SSL_FORCE="${FTP_SSL_FORCE:-true}"
+FTP_SSL_PROTECT_DATA="${FTP_SSL_PROTECT_DATA:-true}"
+FTP_SSL_VERIFY_CERTIFICATE="${FTP_SSL_VERIFY_CERTIFICATE:-false}"
+FTP_PARALLEL="${FTP_PARALLEL:-4}"
+MIRROR_EXCLUDES="${MIRROR_EXCLUDES:-}"
+RUN_DOCKER_UP="${RUN_DOCKER_UP:-true}"
+RUN_SEARCH_REPLACE="${RUN_SEARCH_REPLACE:-true}"
+KEEP_REMOTE_DUMP="${KEEP_REMOTE_DUMP:-false}"
+WP_CONFIG_RELATIVE_PATH="${WP_CONFIG_RELATIVE_PATH:-wp-config.php}"
+
+PROJECT_DIR="$(mkdir -p "$PROJECT_DIR" && cd "$PROJECT_DIR" && pwd)"
+SITE_PATH="$PROJECT_DIR/$SITE_DIR"
+DB_PATH="$PROJECT_DIR/$DB_DIR"
+DOCKER_PATH="$PROJECT_DIR/docker"
+REMOTE_PUBLIC_URL="${REMOTE_PUBLIC_URL%/}"
+FTP_REMOTE_PATH="${FTP_REMOTE_PATH%/}"
+WP_CONFIG_RELATIVE_PATH="${WP_CONFIG_RELATIVE_PATH#/}"
+
+mkdir -p "$SITE_PATH" "$DB_PATH" "$DOCKER_PATH"
+
+lftp_base_settings="
+set ftp:ssl-force $FTP_SSL_FORCE
+set ftp:ssl-protect-data $FTP_SSL_PROTECT_DATA
+set ssl:verify-certificate $FTP_SSL_VERIFY_CERTIFICATE
+"
+
+run_lftp() {
+  local commands="$1"
+  lftp -u "$FTP_USER","$FTP_PASSWORD" "ftp://$FTP_DOMAIN" -e "$lftp_base_settings
+$commands
+bye"
+}
+
+mirror_args=(--continue "--parallel=$FTP_PARALLEL" --verbose=3)
+if [[ -n "$MIRROR_EXCLUDES" ]]; then
+  IFS=',' read -r -a excludes <<< "$MIRROR_EXCLUDES"
+  for exclude in "${excludes[@]}"; do
+    exclude="${exclude#"${exclude%%[![:space:]]*}"}"
+    exclude="${exclude%"${exclude##*[![:space:]]}"}"
+    [[ -n "$exclude" ]] || continue
+    mirror_args+=(--exclude-glob "$exclude/**")
+  done
+fi
+
+log "Downloading $FTP_REMOTE_PATH into $SITE_PATH"
+run_lftp "mirror ${mirror_args[*]} \"$FTP_REMOTE_PATH\" \"$SITE_PATH\""
+
+WP_CONFIG_LOCAL="$SITE_PATH/$WP_CONFIG_RELATIVE_PATH"
+[[ -f "$WP_CONFIG_LOCAL" ]] || die "Could not find local wp-config.php at $WP_CONFIG_LOCAL"
+
+token="$(random_hex 16)"
+suffix="$(random_hex 4)"
+exporter_name="wp-db-exporter-$suffix.php"
+remote_dump_name="wp-local-dump-$suffix.sql.gz"
+exporter_local="$(mktemp "${TMPDIR:-/tmp}/wp-db-exporter.XXXXXX.php")"
+remote_exporter="$FTP_REMOTE_PATH/$exporter_name"
+remote_dump="$FTP_REMOTE_PATH/$remote_dump_name"
+local_dump="$DB_PATH/$DB_DUMP_FILE"
+
+cleanup() {
+  rm -f "$exporter_local"
+}
+trap cleanup EXIT
+
+cat > "$exporter_local" <<'PHP'
+<?php
+error_reporting(E_ALL);
+ini_set('display_errors', '0');
+
+define('EXPORT_TOKEN', '__EXPORT_TOKEN__');
+define('OUTPUT_FILE', '__OUTPUT_FILE__');
+define('WP_CONFIG_RELATIVE_PATH', '__WP_CONFIG_RELATIVE_PATH__');
+
+function local_export_hash_equals(\$expected, \$actual) {
+    if (function_exists('hash_equals')) {
+        return hash_equals(\$expected, \$actual);
+    }
+
+    return \$expected === \$actual;
+}
+
+if (!local_export_hash_equals(EXPORT_TOKEN, isset(\$_GET['token']) ? \$_GET['token'] : '')) {
+    http_response_code(404);
+    exit;
+}
+
+set_time_limit(0);
+ignore_user_abort(true);
+header('Content-Type: application/json; charset=utf-8');
+
+try {
+    define('SHORTINIT', true);
+    require_once dirname(__FILE__) . '/' . WP_CONFIG_RELATIVE_PATH;
+
+    \$mysqli = mysqli_init();
+    if (!\$mysqli) {
+        throw new Exception('Could not initialize mysqli');
+    }
+
+    if (!\$mysqli->real_connect(DB_HOST, DB_USER, DB_PASSWORD, DB_NAME)) {
+        throw new Exception('Database connection failed: ' . mysqli_connect_error());
+    }
+
+    \$mysqli->set_charset(defined('DB_CHARSET') && DB_CHARSET !== '' ? DB_CHARSET : 'utf8mb4');
+    \$outputPath = dirname(__FILE__) . '/' . OUTPUT_FILE;
+    \$gz = gzopen(\$outputPath, 'wb9');
+    if (\$gz === false) {
+        throw new Exception('Could not open dump file for writing');
+    }
+
+    \$write = function (\$content) use (\$gz) {
+        gzwrite(\$gz, \$content);
+    };
+    \$quoteIdentifier = function (\$identifier) {
+        return '`' . str_replace('`', '``', \$identifier) . '`';
+    };
+    \$quoteValue = function (\$value) use (\$mysqli) {
+        if (\$value === null) {
+            return 'NULL';
+        }
+
+        return "'" . \$mysqli->real_escape_string((string) \$value) . "'";
+    };
+
+    \$write("-- WordPress database dump for local Docker\n");
+    \$write("-- Generated: " . gmdate('c') . "\n\n");
+    \$write("SET SQL_MODE = \"NO_AUTO_VALUE_ON_ZERO\";\n");
+    \$write("SET time_zone = \"+00:00\";\n");
+    \$write("SET NAMES utf8mb4;\n");
+    \$write("SET FOREIGN_KEY_CHECKS = 0;\n\n");
+
+    \$tables = array();
+    \$result = \$mysqli->query('SHOW FULL TABLES', MYSQLI_STORE_RESULT);
+    if (!\$result) {
+        throw new Exception('Could not list tables: ' . \$mysqli->error);
+    }
+
+    while (\$row = \$result->fetch_array(MYSQLI_NUM)) {
+        if (!isset(\$row[1]) || \$row[1] === 'BASE TABLE') {
+            \$tables[] = \$row[0];
+        }
+    }
+    \$result->free();
+
+    foreach (\$tables as \$table) {
+        \$quotedTable = \$quoteIdentifier(\$table);
+        \$write("\n-- Table structure for {\$quotedTable}\n");
+        \$write("DROP TABLE IF EXISTS {\$quotedTable};\n");
+
+        \$createResult = \$mysqli->query('SHOW CREATE TABLE ' . \$quotedTable, MYSQLI_STORE_RESULT);
+        if (!\$createResult) {
+            throw new Exception("Could not inspect {\$table}: " . \$mysqli->error);
+        }
+        \$createRow = \$createResult->fetch_assoc();
+        \$createResult->free();
+        \$write((isset(\$createRow['Create Table']) ? \$createRow['Create Table'] : '') . ";\n\n");
+
+        \$dataResult = \$mysqli->query('SELECT * FROM ' . \$quotedTable, MYSQLI_USE_RESULT);
+        if (!\$dataResult) {
+            throw new Exception("Could not dump {\$table}: " . \$mysqli->error);
+        }
+
+        \$fields = \$dataResult->fetch_fields();
+        \$columns = array();
+        foreach (\$fields as \$field) {
+            \$columns[] = \$quoteIdentifier(\$field->name);
+        }
+        \$columnList = implode(', ', \$columns);
+
+        while (\$row = \$dataResult->fetch_assoc()) {
+            \$values = array_map(\$quoteValue, array_values(\$row));
+            \$write('INSERT INTO ' . \$quotedTable . ' (' . \$columnList . ') VALUES (' . implode(', ', \$values) . ");\n");
+        }
+        \$dataResult->free();
+    }
+
+    \$write("\nSET FOREIGN_KEY_CHECKS = 1;\n");
+    gzclose(\$gz);
+    \$mysqli->close();
+
+    echo json_encode(array(
+        'ok' => true,
+        'file' => OUTPUT_FILE,
+        'tables' => count(\$tables),
+        'bytes' => filesize(\$outputPath),
+    ), JSON_PRETTY_PRINT);
+} catch (Exception \$e) {
+    http_response_code(500);
+    echo json_encode(array(
+        'ok' => false,
+        'error' => \$e->getMessage(),
+    ), JSON_PRETTY_PRINT);
+}
+PHP
+
+sed -i.bak \
+  -e "s/__EXPORT_TOKEN__/$(escape_sed_replacement "$token")/g" \
+  -e "s/__OUTPUT_FILE__/$(escape_sed_replacement "$remote_dump_name")/g" \
+  -e "s/__WP_CONFIG_RELATIVE_PATH__/$(escape_sed_replacement "$WP_CONFIG_RELATIVE_PATH")/g" \
+  "$exporter_local"
+rm -f "$exporter_local.bak"
+
+if command -v php >/dev/null 2>&1; then
+  php -l "$exporter_local" >/dev/null
+fi
+
+log "Uploading temporary DB exporter"
+run_lftp "put \"$exporter_local\" -o \"$remote_exporter\""
+
+log "Generating remote DB dump"
+curl -kfsS --max-time 900 "$REMOTE_PUBLIC_URL/$exporter_name?token=$token" >/dev/null
+
+log "Downloading DB dump to $local_dump"
+run_lftp "get \"$remote_dump\" -o \"$local_dump\""
+
+if ! bool_is_true "$KEEP_REMOTE_DUMP"; then
+  log "Removing temporary remote files"
+  run_lftp "rm \"$remote_exporter\"
+rm \"$remote_dump\"" || log "Remote cleanup failed; please remove $remote_exporter and $remote_dump manually."
+fi
+
+log "Generating Docker files"
+cp "$TOOL_DIR/templates/php.ini" "$DOCKER_PATH/php.ini"
+
+cat > "$PROJECT_DIR/docker-compose.yml" <<YAML
+name: $COMPOSE_PROJECT_NAME
+
+services:
+  db:
+    image: $MARIADB_IMAGE
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    environment:
+      MYSQL_DATABASE: $MYSQL_DATABASE
+      MYSQL_USER: $MYSQL_USER
+      MYSQL_PASSWORD: $MYSQL_PASSWORD
+      MYSQL_ROOT_PASSWORD: $MYSQL_ROOT_PASSWORD
+    volumes:
+      - db_data:/var/lib/mysql
+      - ./$DB_DIR/$DB_DUMP_FILE:/docker-entrypoint-initdb.d/001-wordpress.sql.gz:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p$MYSQL_ROOT_PASSWORD"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  wordpress:
+    image: $WORDPRESS_IMAGE
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "$LOCAL_PORT:80"
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_NAME: $MYSQL_DATABASE
+      WORDPRESS_DB_USER: $MYSQL_USER
+      WORDPRESS_DB_PASSWORD: $MYSQL_PASSWORD
+      WP_HOME: $LOCAL_URL
+      WP_SITEURL: $LOCAL_URL
+    volumes:
+      - ./$SITE_DIR:/var/www/html
+      - ./docker/php.ini:/usr/local/etc/php/conf.d/local.ini:ro
+
+  wpcli:
+    image: $WPCLI_IMAGE
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_NAME: $MYSQL_DATABASE
+      WORDPRESS_DB_USER: $MYSQL_USER
+      WORDPRESS_DB_PASSWORD: $MYSQL_PASSWORD
+      WP_HOME: $LOCAL_URL
+      WP_SITEURL: $LOCAL_URL
+    volumes:
+      - ./$SITE_DIR:/var/www/html
+    working_dir: /var/www/html
+    entrypoint: ["wp"]
+
+volumes:
+  db_data:
+YAML
+
+if [[ -f "$WP_CONFIG_LOCAL" ]]; then
+  log "Patching local wp-config.php for Docker"
+  cp "$WP_CONFIG_LOCAL" "$WP_CONFIG_LOCAL.remote-backup"
+
+  mysql_database_php="$(escape_sed_replacement "$(php_single_quoted_value "$MYSQL_DATABASE")")"
+  mysql_user_php="$(escape_sed_replacement "$(php_single_quoted_value "$MYSQL_USER")")"
+  mysql_password_php="$(escape_sed_replacement "$(php_single_quoted_value "$MYSQL_PASSWORD")")"
+
+  sed -i.bak -E "s/define\\( *'DB_NAME' *, *'[^']*' *\\);/define('DB_NAME', getenv('WORDPRESS_DB_NAME') ?: '$mysql_database_php');/" "$WP_CONFIG_LOCAL"
+  sed -i.bak -E "s/define\\( *'DB_USER' *, *'[^']*' *\\);/define('DB_USER', getenv('WORDPRESS_DB_USER') ?: '$mysql_user_php');/" "$WP_CONFIG_LOCAL"
+  sed -i.bak -E "s/define\\( *'DB_PASSWORD' *, *'[^']*' *\\);/define('DB_PASSWORD', getenv('WORDPRESS_DB_PASSWORD') ?: '$mysql_password_php');/" "$WP_CONFIG_LOCAL"
+  sed -i.bak -E "s/define\\( *'DB_HOST' *, *'[^']*' *\\);/define('DB_HOST', getenv('WORDPRESS_DB_HOST') ?: 'db:3306');/" "$WP_CONFIG_LOCAL"
+  rm -f "$WP_CONFIG_LOCAL.bak"
+
+  if ! grep -q "getenv('WP_HOME')" "$WP_CONFIG_LOCAL"; then
+    php_block="
+if (getenv('WP_HOME')) {
+	define('WP_HOME', getenv('WP_HOME'));
+}
+
+if (getenv('WP_SITEURL')) {
+	define('WP_SITEURL', getenv('WP_SITEURL'));
+}
+"
+    awk -v block="$php_block" '
+      tolower($0) ~ /deja de editar|stop editing|happy publishing/ && !done {
+        print block
+        done=1
+      }
+      { print }
+    ' "$WP_CONFIG_LOCAL" > "$WP_CONFIG_LOCAL.tmp"
+    mv "$WP_CONFIG_LOCAL.tmp" "$WP_CONFIG_LOCAL"
+  fi
+fi
+
+cat > "$PROJECT_DIR/README.md" <<MD
+# Local WordPress clone
+
+Generated by \`wp-ftp-dockerizer\`.
+
+## Run
+
+\`\`\`sh
+docker compose up -d
+\`\`\`
+
+Open:
+
+\`\`\`text
+$LOCAL_URL
+\`\`\`
+
+The database is imported from \`$DB_DIR/$DB_DUMP_FILE\` the first time Docker creates the \`db_data\` volume.
+
+## Reimport from scratch
+
+\`\`\`sh
+docker compose down -v
+docker compose up -d
+\`\`\`
+
+## Run URL replacement again
+
+\`\`\`sh
+docker compose run --rm wpcli search-replace '$REMOTE_PUBLIC_URL' '$LOCAL_URL' --all-tables --skip-columns=guid
+\`\`\`
+MD
+
+if bool_is_true "$RUN_DOCKER_UP"; then
+  log "Starting Docker"
+  (cd "$PROJECT_DIR" && docker compose up -d)
+
+  if bool_is_true "$RUN_SEARCH_REPLACE"; then
+    log "Waiting for database import to finish"
+    for _ in $(seq 1 180); do
+      if (cd "$PROJECT_DIR" && docker compose logs db | grep -Eq 'MariaDB init process done|ready for start up'); then
+        break
+      fi
+      sleep 2
+    done
+
+    log "Replacing remote URLs with local URL"
+    (cd "$PROJECT_DIR" && docker compose run --rm wpcli search-replace "$REMOTE_PUBLIC_URL" "$LOCAL_URL" --all-tables --skip-columns=guid) || \
+      log "URL replacement failed; run it manually after Docker finishes starting."
+  fi
+fi
+
+log "Done. Project created at $PROJECT_DIR"
+log "Local URL: $LOCAL_URL"
